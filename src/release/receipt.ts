@@ -1,6 +1,7 @@
 import { decisionId, type Desk, type Decision, type Evidence } from '../stage/desk.js';
 import { measure, type Signal } from '../stage/meter.js';
 import { readRequest, type ClipRequest } from '../stage/program.js';
+import { readAlignmentRecord, type AlignmentRecord } from '../stage/beats.js';
 import {
   canonical, DeskError, fields, hex, integer, json, key, list, MAX_CLIP, record, sha, span,
 } from '../value.js';
@@ -9,7 +10,7 @@ import { fromWave, MAX_WAVE_BYTES, toWave } from './wave.js';
 export const MAX_RECEIPT_BYTES = 1024 * 1024;
 
 export interface Receipt {
-  version: 1;
+  version: 1 | 2;
   uid: string;
   program: string;
   rights: string;
@@ -20,6 +21,8 @@ export interface Receipt {
   output: Signal;
   permissions: string[];
   waveform: {bytes: number; hash: string};
+  /** Version-2 clock alignment used to render the excerpt. */
+  alignment?: AlignmentRecord;
 }
 
 export interface Package {
@@ -71,8 +74,8 @@ function payload(decision: Decision, wav: Buffer): Omit<Receipt, 'uid'> {
   if (!decision.accepted || !decision.capture || !decision.output) {
     throw new DeskError('receipt', 'a clip may only be delivered with an accepted decision');
   }
-  return {
-    version: 1,
+  const body: Omit<Receipt, 'uid'> = {
+    version: decision.alignment ? 2 : 1,
     program: decision.program,
     rights: decision.rights,
     request: decision.request,
@@ -83,10 +86,12 @@ function payload(decision: Decision, wav: Buffer): Omit<Receipt, 'uid'> {
     permissions: decision.use.allowances,
     waveform: {bytes: wav.length, hash: sha(wav)},
   };
+  if (decision.alignment) body.alignment = decision.alignment;
+  return body;
 }
 
-export function issue(desk: Desk, request: unknown): Package | {denied: Decision} {
-  const {decision, samples} = desk.assess(request);
+export function issue(desk: Desk, request: unknown, beatsOverride?: unknown): Package | {denied: Decision} {
+  const {decision, samples} = desk.assess(request, beatsOverride);
   if (!samples) return {denied: decision};
   const wav = toWave(samples);
   const body = payload(decision, wav);
@@ -97,17 +102,26 @@ export function issue(desk: Desk, request: unknown): Package | {denied: Decision
   return {receipt, wav};
 }
 
-export function parseReceipt(bytes: Uint8Array): Receipt {
-  const raw = record(json(bytes, MAX_RECEIPT_BYTES, 'receipt'), 'receipt');
-  fields(raw, ['version','uid','program','rights','request','verdict','take','evidence','output','permissions','waveform'], 'receipt');
-  if (raw.version !== 1) throw new DeskError('receipt', 'unsupported receipt version');
+const RECEIPT_FIELDS = ['version','uid','program','rights','request','verdict','take','evidence','output','permissions','waveform'] as const;
+
+function parseCommonReceipt(raw: Record<string, unknown>): {
+  uid: string;
+  common: Omit<Receipt, 'uid' | 'version' | 'alignment'>;
+  version: 1 | 2;
+  alignment: AlignmentRecord | undefined;
+} {
+  const version = raw.version;
+  if (version !== 1 && version !== 2) throw new DeskError('receipt', 'unsupported receipt version');
+  fields(raw, RECEIPT_FIELDS, 'receipt', version === 2 ? ['alignment'] : []);
+  if (version === 2 && raw.alignment === undefined) {
+    throw new DeskError('receipt', 'version-2 receipt missing alignment');
+  }
   const take = record(raw.take, 'receipt take');
   fields(take, ['id','device','revision','capture'], 'receipt take');
   const waveform = record(raw.waveform, 'waveform');
   fields(waveform, ['bytes','hash'], 'waveform');
   const uid = hex(raw.uid, 'receipt ID');
-  const body: Omit<Receipt, 'uid'> = {
-    version: 1,
+  const common = {
     program: hex(raw.program, 'program digest'),
     rights: hex(raw.rights, 'rights digest'),
     request: readRequest(raw.request),
@@ -125,18 +139,32 @@ export function parseReceipt(bytes: Uint8Array): Receipt {
       hash: hex(waveform.hash, 'waveform digest'),
     },
   };
-  if (uid !== sha(canonical(body))) throw new DeskError('receipt', 'receipt digest mismatch');
-  return {...body, uid};
+  const alignment = version === 2 ? readAlignmentRecord(raw.alignment) : undefined;
+  return {uid, common, version, alignment};
 }
 
-function verifyTrack(item: Evidence, receipt: Receipt): void {
-  const {request, take} = receipt;
+export function parseReceipt(bytes: Uint8Array): Receipt {
+  const raw = record(json(bytes, MAX_RECEIPT_BYTES, 'receipt'), 'receipt');
+  const {uid, common, version, alignment} = parseCommonReceipt(raw);
+  const signed: Omit<Receipt, 'uid'> = version === 2 && alignment
+    ? {version: 2, ...common, alignment}
+    : {version: 1, ...common};
+  if (uid !== sha(canonical(signed))) throw new DeskError('receipt', 'receipt digest mismatch');
+  return {...signed, uid};
+}
+
+function verifySignalWindow(item: Evidence, request: ClipRequest): void {
   if (item.signal.frames !== request.end - request.start ||
       item.signal.peakAt < request.start || item.signal.peakAt >= request.end ||
       (item.signal.lastClipped !== null &&
         (item.signal.lastClipped < request.start || item.signal.lastClipped >= request.end))) {
     throw new DeskError('receipt', 'track summary does not match the requested interval');
   }
+}
+
+function verifyTrack(item: Evidence, receipt: Receipt): void {
+  const {request, take} = receipt;
+  verifySignalWindow(item, request);
   let cursor = request.start;
   for (const piece of item.proofs) {
     if (piece.capture !== take.capture || piece.start !== cursor || piece.end > request.end) {
@@ -145,6 +173,29 @@ function verifyTrack(item: Evidence, receipt: Receipt): void {
     cursor = piece.end;
   }
   if (cursor !== request.end) throw new DeskError('receipt', 'track proofs leave an uncovered suffix');
+}
+
+function verifyAlignedTrack(item: Evidence, receipt: Receipt): void {
+  const alignment = receipt.alignment;
+  if (!alignment) throw new DeskError('receipt', 'aligned receipt missing clock record');
+  verifySignalWindow(item, receipt.request);
+  const track = alignment.tracks.find(entry => entry.track === item.track);
+  if (!track || !track.deviceWindow) {
+    throw new DeskError('receipt', 'aligned evidence has no reviewed clock window');
+  }
+  let cursor = track.deviceWindow.start;
+  for (const piece of item.proofs) {
+    if (track.capture && piece.capture !== track.capture) {
+      throw new DeskError('receipt', 'track proof capture does not match the beat source');
+    }
+    if (piece.start !== cursor || piece.end > track.deviceWindow.end) {
+      throw new DeskError('receipt', 'aligned track proofs do not describe consecutive device samples');
+    }
+    cursor = piece.end;
+  }
+  if (cursor !== track.deviceWindow.end) {
+    throw new DeskError('receipt', 'aligned track proofs leave an uncovered device suffix');
+  }
 }
 
 export function inspectPackage(receiptBytes: Uint8Array, wav: Buffer): Receipt {
@@ -162,7 +213,10 @@ export function inspectPackage(receiptBytes: Uint8Array, wav: Buffer): Receipt {
       (receipt.request.sound !== 'mic' && receipt.evidence.length !== 2)) {
     throw new DeskError('receipt', 'receipt does not cover the declared tracks');
   }
-  for (const slice of receipt.evidence) verifyTrack(slice, receipt);
+  for (const slice of receipt.evidence) {
+    if (receipt.version === 2) verifyAlignedTrack(slice, receipt);
+    else verifyTrack(slice, receipt);
+  }
   return receipt;
 }
 

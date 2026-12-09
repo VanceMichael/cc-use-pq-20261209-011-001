@@ -14,10 +14,11 @@ const help = {
   commands: [
     'inspect <capture>',
     'inventory <case>',
-    'review <case> <request>',
+    'review <case> <request> [beats]',
     'slate <case> <requests>',
     'compare <previous-case> <current-case> <request>',
-    'deliver <case> <request> <folder>',
+    'deliver <case> <request> <folder> [beats]',
+    'align <case> <request> [beats]',
     'verify <receipt-folder> [case]',
     'audit <folder>',
   ],
@@ -27,9 +28,31 @@ async function readJson(file: string): Promise<unknown> {
   return json(await readBounded(file, MAX_JSON), MAX_JSON, 'document');
 }
 
+async function readCaseBeats(data: Record<string, unknown>, dir: string): Promise<unknown> {
+  const pathKeys = ['beatsFile', 'beatsPath', 'beatFile', 'beatSheetFile', 'alignmentFile', 'clockFile'];
+  const inlineKeys = ['beats', 'beatSheet', 'alignment', 'clock'];
+  for (const key of pathKeys) {
+    const value = data[key];
+    if (typeof value === 'string' && value.trim()) {
+      return json(await readBounded(resolve(dir, text(value, 'beat sheet path', 250)), MAX_JSON), MAX_JSON, 'beat sheet');
+    }
+  }
+  for (const key of inlineKeys) {
+    const value = data[key];
+    if (typeof value === 'string' && value.trim()) {
+      return json(await readBounded(resolve(dir, text(value, 'beat sheet path', 250)), MAX_JSON), MAX_JSON, 'beat sheet');
+    }
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
 async function openCase(file: string): Promise<Desk> {
   const data = record(await readJson(file), 'case');
-  fields(data, ['program','rights','captures'], 'case');
+  fields(data, ['program', 'rights', 'captures'], 'case', [
+    'beats', 'beatsFile', 'beatsPath', 'beatFile', 'beatSheet', 'beatSheetFile',
+    'alignment', 'alignmentFile', 'clock', 'clockFile',
+  ]);
   const dir = dirname(resolve(file));
   const files = list(data.captures, 'capture paths', 0, 24).map(raw => resolve(dir, text(raw, 'capture path', 250)));
   unique(files, 'capture path');
@@ -41,7 +64,8 @@ async function openCase(file: string): Promise<Desk> {
     if (combined > 32 * 1024 * 1024) throw new DeskError('budget', 'combined capture size exceeds limit');
     loaded.push(bytes);
   }
-  return new Desk(data.program, data.rights, loaded);
+  const beats = await readCaseBeats(data, dir);
+  return new Desk(data.program, data.rights, loaded, beats);
 }
 
 function count(args: string[], min: number, max = min): void {
@@ -70,9 +94,10 @@ export async function command(name: string, args: string[]): Promise<{data: unkn
       return {data: desk.readInventory()};
     }
     case 'review': {
-      count(args, 2);
+      count(args, 2, 3);
       const desk = await openCase(args[0]!);
-      const {decision} = desk.assess(await readJson(args[1]!));
+      const beats = args[2] ? await readJson(args[2]!) : undefined;
+      const {decision} = desk.assess(await readJson(args[1]!), beats);
       return {data: decision, denied: !decision.accepted};
     }
     case 'slate': {
@@ -91,11 +116,20 @@ export async function command(name: string, args: string[]): Promise<{data: unkn
       return {data: {previous: a, current: b, delta: compareDecisions(a, b)}};
     }
     case 'deliver': {
-      count(args, 3);
+      count(args, 3, 4);
       const desk = await openCase(args[0]!);
-      const item = issue(desk, await readJson(args[1]!));
+      const beats = args[3] ? await readJson(args[3]!) : undefined;
+      const item = issue(desk, await readJson(args[1]!), beats);
       if ('denied' in item) return {data: item.denied, denied: true};
       return {data: await retain(args[2]!, item)};
+    }
+    case 'align': {
+      count(args, 2, 3);
+      const desk = await openCase(args[0]!);
+      const beats = args[2] ? await readJson(args[2]!) : undefined;
+      const report = desk.alignmentReport(await readJson(args[1]!), beats);
+      if (!report) throw new DeskError('input', 'the case provides no common beat sheet for this cue');
+      return {data: report, denied: report.problems.length > 0};
     }
     case 'verify': {
       count(args, 1, 2);

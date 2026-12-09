@@ -66,11 +66,16 @@ export function unique<T>(values: readonly T[], label: string): void {
   if (new Set(values).size !== values.length) throw new DeskError('conflict', `duplicate ${label}`);
 }
 
-export function fields(value: Record<string, unknown>, required: readonly string[], label: string): void {
+export function fields(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  label: string,
+  optional: readonly string[] = [],
+): void {
   for (const name of required) {
     if (!Object.hasOwn(value, name)) throw new DeskError('input', `missing ${label} field ${name}`);
   }
-  const allowed = new Set(required);
+  const allowed = new Set([...required, ...optional]);
   for (const name of Object.keys(value)) {
     if (!allowed.has(name)) throw new DeskError('input', `unknown ${label} field ${name}`);
   }
